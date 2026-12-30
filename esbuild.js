@@ -136,6 +136,38 @@ const evalRewritePlugin = {
     },
 };
 
+/** 匹配 peggy 文法文件里的 `const grammars = String.raw`...`;` */
+const GRAMMAR_RE = /const grammars\s*=\s*String\.raw`([\s\S]*?)`;/;
+const GENERATE_RE = /peggy\.generate\(\s*grammars\s*\)/;
+
+/**
+ * 在钩子函数结束处插入预编译解析器工厂。
+ * 注意：这里刻意不重建整个模块——上游 peggy 文件除了 default 还有命名导出
+ * （如 loon.js 的 setLoonInterfaceOption），重建会丢掉它们并在打包时报
+ * "No matching export"。改为原地替换 peggy.generate(grammars) 调用。
+ */
+function injectPrecompiledParser(source, parserSource) {
+    const factory = `
+let __precompiledParserCache;
+function __precompiledParser() {
+    if (!__precompiledParserCache) {
+        __precompiledParserCache = (function() {
+            var module = { exports: {} };
+            var exports = module.exports;
+${parserSource}
+            return module.exports;
+        })();
+    }
+    return __precompiledParserCache;
+}
+`;
+    return source
+        // 不再需要运行时 peggy（避免把文法编译器打进 Worker）
+        .replace(/^import peggy from ['"]peggy['"];?\s*$/m, '')
+        .replace(/^import \{\s*peggy\s*\} from ['"]peggy['"];?\s*$/m, '')
+        .replace(GENERATE_RE, '__precompiledParser()') + factory;
+}
+
 /** 插件：peggy 预编译 */
 const peggyPrecompilePlugin = {
     name: 'peggy-precompile',
@@ -156,50 +188,33 @@ const peggyPrecompilePlugin = {
                 if (!args.path.startsWith(peggyDir)) return null;
 
                 const source = fs.readFileSync(args.path, 'utf8');
+                const name = path.basename(args.path);
 
-                // \u63d0\u53d6\u6587\u6cd5\u5b57\u7b26\u4e32
-                const grammarMatch = source.match(
-                    /const grammars\s*=\s*String\.raw`([\s\S]*?)`;/,
-                );
+                const grammarMatch = GRAMMAR_RE.exec(source);
                 if (!grammarMatch) {
-                    console.warn(
-                        `[peggy-precompile] Could not find grammar in ${args.path}`,
-                    );
+                    // 没有 String.raw 文法（如手写解析器 trojan-uri.js）：
+                    // 交回默认处理，保留原文件全部导出。
+                    console.log(`[peggy-precompile] Skip (no grammar): ${name}`);
+                    return null;
+                }
+                if (!GENERATE_RE.test(source)) {
+                    console.log(`[peggy-precompile] Skip (no generate call): ${name}`);
                     return null;
                 }
 
-                const grammar = grammarMatch[1];
-
                 try {
                     const peggy = require('peggy');
-                    // 生成解析器源码
-                    const parserSource = peggy.generate(grammar, {
+                    const parserSource = peggy.generate(grammarMatch[1], {
                         output: 'source',
                         format: 'commonjs',
                     });
 
-                    // 构建替代模块
-                    const contents = `
-let parser;
-export default function getParser() {
-    if (!parser) {
-        parser = (function() {
-            var module = { exports: {} };
-            var exports = module.exports;
-            ${parserSource}
-            return module.exports;
-        })();
-    }
-    return parser;
-}
-`;
-                    console.log(
-                        `[peggy-precompile] Pre-compiled: ${path.basename(args.path)}`,
-                    );
+                    const contents = injectPrecompiledParser(source, parserSource);
+                    console.log(`[peggy-precompile] Pre-compiled: ${name}`);
                     return { contents, loader: 'js' };
                 } catch (e) {
                     console.error(
-                        `[peggy-precompile] Failed to compile ${path.basename(args.path)}: ${e.message}`,
+                        `[peggy-precompile] Failed to compile ${name}: ${e.message}`,
                     );
                     return null; // 回退到原始处理
                 }
